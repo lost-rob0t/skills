@@ -40,6 +40,8 @@ Client-specific paths are deployment views. Do not maintain separate editable co
 - `debug-system` - debug, cpu, io, memory, pressure, diagnostics, performance.
 - `discover-workflows` - discover repeated Bash, Emacs, and ActivityWatch workflows for dotfiles suggestions.
 - `dotfiles-workflow` - dotfiles, declarative-config, nix, home-manager, mcp.
+- `emacs-eval` - emacs, emacsclient, elisp, daemon, evaluation, batch.
+- `emacs-org-todo` - org, todo, org-ql, agenda, capture, clocking.
 - `forgejo-repo-bootstrap` - forgejo, repositories, adard, issues, bootstrap, provenance.
 - `forgejo-skill-edit` - skills, forgejo, editing, validation, gitflow, pull-request, CI.
 - `free-resources` - memory, cpu, resources, kill, consent, cleanup.

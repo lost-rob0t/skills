@@ -16,6 +16,8 @@
         debug-system = ./skills/debug-system;
         discover-workflows = ./skills/discover-workflows;
         dotfiles-workflow = ./skills/dotfiles-workflow;
+        emacs-eval = ./skills/emacs-eval;
+        emacs-org-todo = ./skills/emacs-org-todo;
         forgejo-repo-bootstrap = ./skills/forgejo-repo-bootstrap;
         forgejo-skill-edit = ./skills/forgejo-skill-edit;
         free-resources = ./skills/free-resources;
