@@ -22,6 +22,9 @@ ENV_VAR = "DISCORD_NOTIFY_WEBHOOK_URL"
 USER_RELATIVE = os.path.join("discord-notify", "webhook.url")
 REPO_RELATIVE = os.path.join(".local", "webhooks", "discord.url")
 TIMEOUT = 15
+# Discord's Cloudflare rejects the python-urllib default User-Agent with
+# error 1010; every request must declare its own UA.
+USER_AGENT = "discord-notify/1.0"
 MAX_CONTENT = 1900
 TRUNCATION_MARKER = "\n…[truncated]"
 
@@ -129,7 +132,7 @@ def status_code(response) -> int | None:
 
 def post_message(url: str, payload: dict, timeout: int = TIMEOUT) -> tuple[int | None, bytes]:
     data = json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "User-Agent": USER_AGENT}, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return status_code(response), response.read()
@@ -151,7 +154,7 @@ def error_message(body: bytes) -> str:
 
 
 def validate_webhook(url: str, timeout: int = TIMEOUT) -> tuple[str, str] | None:
-    request = urllib.request.Request(url, method="GET")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read()

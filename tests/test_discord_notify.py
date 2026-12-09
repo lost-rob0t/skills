@@ -339,6 +339,29 @@ class SendTests(BaseCase):
         self.assertEqual(body["content"], "[ok] Build: see [redacted-webhook] done")
         self.assertEqual(body["allowed_mentions"], {"parse": []})
 
+    def test_post_carries_user_agent(self) -> None:
+        # Discord's Cloudflare rejects the python-urllib default User-Agent
+        # with error 1010; every request must declare its own UA.
+        requests = self.capture_post(payload_status=204)
+        status, _out, _err = self.run_main("send", "hello")
+        self.assertEqual(status, 0)
+        agent = requests[0].get_header("User-agent")
+        self.assertTrue(agent)
+        self.assertNotIn("Python-urllib", agent)
+
+    def test_validation_request_carries_user_agent(self) -> None:
+        seen: list[urllib.request.Request] = []
+
+        def get_validation(request: urllib.request.Request, timeout: float = None) -> FakeResponse:
+            seen.append(request)
+            return FakeResponse(json.dumps(WEBHOOK_JSON).encode())
+
+        self.patch_urlopen(get_validation)
+        self.assertIsNotNone(dn.validate_webhook(WEBHOOK_URL))
+        agent = seen[0].get_header("User-agent")
+        self.assertTrue(agent)
+        self.assertNotIn("Python-urllib", agent)
+
     def test_argv_wins_over_stdin(self) -> None:
         requests = self.capture_post()
         status, _out, _err = self.run_main("send", "--stdin", "from argv", stdin="from stdin\n")
