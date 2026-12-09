@@ -14,6 +14,7 @@
         activitywatch-visualize = ./skills/activitywatch-visualize;
         android-adb-deploy = ./skills/android-adb-deploy;
         debug-system = ./skills/debug-system;
+        discord-notify = ./skills/discord-notify;
         discover-workflows = ./skills/discover-workflows;
         dotfiles-workflow = ./skills/dotfiles-workflow;
         emacs-eval = ./skills/emacs-eval;

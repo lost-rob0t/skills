@@ -38,6 +38,7 @@ Client-specific paths are deployment views. Do not maintain separate editable co
 - `activitywatch-visualize` - activitywatch, visualization, timelines, heatmaps, privacy.
 - `android-adb-deploy` - android, adb, wireless-debugging, apk, build, deploy, wearos.
 - `debug-system` - debug, cpu, io, memory, pressure, diagnostics, performance.
+- `discord-notify` - discord, webhook, announce, notifications, progress, agents.
 - `discover-workflows` - discover repeated Bash, Emacs, and ActivityWatch workflows for dotfiles suggestions.
 - `dotfiles-workflow` - dotfiles, declarative-config, nix, home-manager, mcp.
 - `emacs-eval` - emacs, emacsclient, elisp, daemon, evaluation, batch.
