@@ -14,10 +14,17 @@ sanitization of credentials, secrets, webhook URLs, and private paths.
 ## Input
 
 - A Discord incoming webhook URL stored outside any git repository:
-  - user-global: `${XDG_CONFIG_HOME:-~/.config}/discord-notify/webhook.url`
-  - per-repo override: `.local/webhooks/discord.url` (callers keep it gitignored)
+  - default hook: user-global
+    `${XDG_CONFIG_HOME:-~/.config}/discord-notify/webhook.url`,
+    per-repo override `.local/webhooks/discord.url` (callers keep it
+    gitignored);
+  - **named hooks** (`--to NAME`): user-global
+    `${XDG_CONFIG_HOME:-~/.config}/discord-notify/webhooks/<name>.url`,
+    per-repo `.local/webhooks/discord-<name>.url` (walked up like the
+    default). Names match `[a-z0-9][a-z0-9._-]*`.
 - Or the `DISCORD_NOTIFY_WEBHOOK_URL` environment variable.
-- A short message, optional `--title`, optional `--level info|success|warning|error`.
+- A short message, optional `--title`, optional `--level
+  info|success|warning|error`, optional `--to NAME`.
 
 ## Output
 
@@ -31,11 +38,13 @@ masked webhook id; nothing sensitive is printed.
 Run from the skill directory:
 
 ```sh
-scripts/discord-notify init --url -                 # paste URL on stdin; validated before storing
+scripts/discord-notify init --url -                      # paste URL on stdin; validated before storing
+scripts/discord-notify init --to general --url -         # store a NAMED webhook
 scripts/discord-notify init --url "$URL" --scope repo
-scripts/discord-notify status                       # which source resolves, masked id
+scripts/discord-notify status                            # default source + named-hook list, masked ids
+scripts/discord-notify status --to general               # report one named hook
 scripts/discord-notify send "Started ZARA-123: release build" --level info
-scripts/discord-notify send --level success --title "ZARA-123" "merged abc123, gate green"
+scripts/discord-notify send --to project-bot --level success --title "XRON-1" "gate green"
 printf '%s' "$report" | scripts/discord-notify send --stdin --title "report"
 ```
 

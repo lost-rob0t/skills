@@ -15,6 +15,7 @@
         android-adb-deploy = ./skills/android-adb-deploy;
         debug-system = ./skills/debug-system;
         discord-notify = ./skills/discord-notify;
+        discord-reporting = ./skills/discord-reporting;
         discover-workflows = ./skills/discover-workflows;
         dotfiles-workflow = ./skills/dotfiles-workflow;
         emacs-eval = ./skills/emacs-eval;
@@ -68,6 +69,7 @@
         task-steward-worker = ./skills/task-steward-worker;
         youtube-context = ./skills/youtube-context;
         worker-orchestration = ./skills/worker-orchestration;
+        xron = ./skills/xron;
         zara-mcp = ./skills/zara-mcp;
         zara-phone-pair = ./skills/zara-phone-pair;
         zeromq-design = ./skills/zeromq-design;
