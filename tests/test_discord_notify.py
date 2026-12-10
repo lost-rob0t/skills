@@ -127,8 +127,15 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(result, "blob [redacted-secret] end")
 
     def test_forty_char_non_hex_run_redacted(self) -> None:
-        result = dn.sanitize_message("blob " + "Z" * 40 + " end")
+        result = dn.sanitize_message("blob " + "Z9" * 20 + " end")
         self.assertEqual(result, "blob [redacted-secret] end")
+
+    def test_pure_alpha_word_run_survives(self) -> None:
+        # tool lists and path runs are not secrets: no digits, no hex
+        result = dn.sanitize_message(
+            "runners (pi/opencode/claude/codex/zara/agentProlog) shipped")
+        self.assertEqual(
+            result, "runners (pi/opencode/claude/codex/zara/agentProlog) shipped")
 
     def test_git_sha_survives(self) -> None:
         result = dn.sanitize_message(f"built {SHA40} ok")
@@ -428,6 +435,106 @@ class StatusTests(BaseCase):
         status, _out, err = self.run_main("status")
         self.assertEqual(status, 2)
         self.assertIn("init", err)
+
+
+class NamedWebhookTests(InitTests):
+    """Multi-webhook support: --to NAME resolution, init, status listing.
+
+    InitTests (not SendTests) is the base: SendTests' setUp pins
+    DISCORD_NOTIFY_WEBHOOK_URL, which would shadow named resolution.
+    """
+
+    def capture_post(self, payload_status: int = 204, payload: bytes = b"") -> list[urllib.request.Request]:
+        requests: list[urllib.request.Request] = []
+
+        def post(request: urllib.request.Request, timeout: float = None) -> FakeResponse:
+            requests.append(request)
+            return FakeResponse(payload, payload_status)
+
+        self.patch_urlopen(post)
+        return requests
+
+    def named_user_file(self, name: str) -> Path:
+        return self.config / "discord-notify" / "webhooks" / f"{name}.url"
+
+    def named_repo_file(self, name: str) -> Path:
+        return self.repo / ".local" / "webhooks" / f"discord-{name}.url"
+
+    def test_named_user_file_resolves(self) -> None:
+        self.write_file(self.named_user_file("zara-updates"),
+                        WEBHOOK_URL + "\n")
+        url, source = dn.resolve_webhook_url(to_name="zara-updates",
+                                             cwd=str(self.repo))
+        self.assertEqual(url, WEBHOOK_URL)
+        self.assertEqual(source, str(self.named_user_file("zara-updates")))
+
+    def test_named_repo_file_resolves(self) -> None:
+        self.write_file(self.named_repo_file("project-bot"), WEBHOOK_URL + "\n")
+        url, source = dn.resolve_webhook_url(to_name="project-bot",
+                                             cwd=str(self.repo))
+        self.assertEqual(url, WEBHOOK_URL)
+        self.assertEqual(source, str(self.named_repo_file("project-bot")))
+
+    def test_named_ignores_default_files(self) -> None:
+        # a named lookup must not fall back to the default webhook files
+        self.write_file(self.user_file, WEBHOOK_URL + "\n")
+        self.assertEqual(dn.resolve_webhook_url(to_name="music",
+                                                cwd=str(self.repo)),
+                         (None, None))
+
+    def test_named_resolution_independent_per_name(self) -> None:
+        self.write_file(self.named_user_file("music"),
+                        "https://discord.com/api/webhooks/111111111111111111/m\n")
+        self.write_file(self.named_user_file("general"),
+                        "https://discord.com/api/webhooks/222222222222222222/g\n")
+        url, _ = dn.resolve_webhook_url(to_name="general", cwd=str(self.repo))
+        self.assertIn("222222222222222222", url)
+
+    def test_send_to_named_webhook(self) -> None:
+        self.write_file(self.named_user_file("general"), WEBHOOK_URL + "\n")
+        self.capture_post()
+        status, out, _err = self.run_main("send", "--to", "general", "hi")
+        self.assertEqual(status, 0)
+        self.assertIn("delivered", out)
+
+    def test_send_to_missing_named_exits_2_with_hint(self) -> None:
+        status, _out, err = self.run_main("send", "--to", "nope", "hi")
+        self.assertEqual(status, 2)
+        self.assertIn("no webhook 'nope' resolved", err)
+        self.assertIn("--to nope", err)
+
+    def test_send_rejects_bad_hook_name(self) -> None:
+        status, _out, err = self.run_main("send", "--to", "Bad Name!", "hi")
+        self.assertEqual(status, 2)
+        self.assertIn("webhook name", err)
+
+    def test_init_stores_named_webhook(self) -> None:
+        self.patch_urlopen(self.get_validation)
+        status, out, _err = self.run_main(
+            "init", "--to", "zara-updates", "--url", WEBHOOK_URL)
+        self.assertEqual(status, 0)
+        self.assertTrue(self.named_user_file("zara-updates").exists())
+        self.assertEqual(self.mode_of(self.named_user_file("zara-updates")), 0o600)
+        self.assertEqual(self.mode_of(self.named_user_file("zara-updates").parent), 0o700)
+        self.assertIn("zara-updates", out)
+
+    def test_status_lists_named_webhooks(self) -> None:
+        self.write_file(self.user_file, WEBHOOK_URL + "\n")
+        self.write_file(self.named_user_file("general"), WEBHOOK_URL + "\n")
+        self.write_file(self.named_user_file("music"), WEBHOOK_URL + "\n")
+        status, out, _err = self.run_main("status")
+        self.assertEqual(status, 0)
+        self.assertIn("named webhooks:", out)
+        self.assertIn("general", out)
+        self.assertIn("music", out)
+
+    def test_status_to_named_reports_that_hook(self) -> None:
+        self.write_file(self.user_file, WEBHOOK_URL + "\n")
+        self.write_file(self.named_user_file("music"),
+                        "https://discord.com/api/webhooks/111111111111111111/m\n")
+        status, out, _err = self.run_main("status", "--to", "music")
+        self.assertEqual(status, 0)
+        self.assertIn("1111…1111", out)
 
 
 if __name__ == "__main__":

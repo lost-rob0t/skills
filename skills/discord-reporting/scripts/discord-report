@@ -1,0 +1,113 @@
+#!/usr/bin/env sh
+# discord-report: the agent reporting loop (start/milestone/finish) over
+# the discord-notify skill. Thin on purpose: resolution, level mapping,
+# and passthrough only — sanitization and delivery stay in
+# discord-notify.
+#
+# usage:
+#   discord-report start     [--to NAME] [--title T] [--level L] [MESSAGE...]
+#   discord-report milestone [--to NAME] [--title T] [--level L] [MESSAGE...]
+#   discord-report finish    [--to NAME] [--title T] [--level L] [MESSAGE...]
+#   discord-report status [--to NAME]
+#   (passthrough: --stdin, and everything after known flags)
+#
+# env: DISCORD_NOTIFY_BIN  path to the discord-notify script; default
+#                          order: fleet adjacency (installed skills
+#                          live side by side), then PATH.
+set -eu
+
+usage() {
+    cat >&2 <<'EOF'
+usage: discord-report start|milestone|finish [--title T] [--level L]
+                    [--stdin] [MESSAGE...]
+       discord-report status
+EOF
+    exit 2
+}
+
+notify_bin() {
+    if [ -n "${DISCORD_NOTIFY_BIN:-}" ]; then
+        [ -x "$DISCORD_NOTIFY_BIN" ] || {
+            echo "discord-report: DISCORD_NOTIFY_BIN=$DISCORD_NOTIFY_BIN is not executable" >&2
+            exit 2
+        }
+        echo "$DISCORD_NOTIFY_BIN"
+        return 0
+    fi
+    here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+    for c in "$here/../../discord-notify/scripts/discord-notify" \
+             "$here/../discord-notify/scripts/discord-notify"; do
+        [ -x "$c" ] && { echo "$c"; return 0; }
+    done
+    command -v discord-notify >/dev/null 2>&1 && { echo discord-notify; return 0; }
+    echo "discord-report: no discord-notify script found (set DISCORD_NOTIFY_BIN; the discord-notify skill stores the webhook)" >&2
+    exit 2
+}
+
+CMD=${1:-}
+[ -n "$CMD" ] || usage
+shift
+
+case $CMD in
+    status)
+        if [ "${1:-}" = --to ] && [ $# -ge 2 ]; then
+            NOTIFY=$(notify_bin)
+            exec "$NOTIFY" status --to "$2"
+        fi
+        NOTIFY=$(notify_bin)
+        exec "$NOTIFY" status
+        ;;
+    start|milestone|finish)
+        case $CMD in
+            start|milestone) default_level=info ;;
+            finish) default_level=success ;;
+        esac
+        level=$default_level
+        title=
+        to=
+        stdin=
+        while [ $# -gt 0 ]; do
+            case $1 in
+                --level)
+                    [ $# -ge 2 ] || usage
+                    level=$2
+                    shift 2
+                    ;;
+                --title)
+                    [ $# -ge 2 ] || usage
+                    title=$2
+                    shift 2
+                    ;;
+                --to)
+                    [ $# -ge 2 ] || usage
+                    to=$2
+                    shift 2
+                    ;;
+                --stdin)
+                    stdin=1
+                    shift
+                    ;;
+                --)
+                    shift
+                    break
+                    ;;
+                -*)
+                    usage
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+        # final argv order: --level, --title, --to, [--stdin], message...
+        [ -z "$stdin" ] || set -- --stdin "$@"
+        [ -z "$to" ] || set -- --to "$to" "$@"
+        [ -z "$title" ] || set -- --title "$title" "$@"
+        set -- --level "$level" "$@"
+        NOTIFY=$(notify_bin)
+        exec "$NOTIFY" send "$@"
+        ;;
+    *)
+        usage
+        ;;
+esac

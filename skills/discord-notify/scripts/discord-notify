@@ -21,6 +21,7 @@ from pathlib import Path
 ENV_VAR = "DISCORD_NOTIFY_WEBHOOK_URL"
 USER_RELATIVE = os.path.join("discord-notify", "webhook.url")
 REPO_RELATIVE = os.path.join(".local", "webhooks", "discord.url")
+REPO_DIRNAME = os.path.join(".local", "webhooks")
 TIMEOUT = 15
 # Discord's Cloudflare rejects the python-urllib default User-Agent with
 # error 1010; every request must declare its own UA.
@@ -40,14 +41,19 @@ HOME_RE = re.compile(r"/home/[^/]+/")
 NEWLINE_RUN_RE = re.compile(r"\n{4,}")
 
 NO_URL_HINT = "no webhook URL resolved; run: discord-notify init --url -"
+HOOK_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 
 def sanitize_message(text: str) -> str:
     def redact_run(match: re.Match) -> str:
         run = match.group(0)
         if len(run) == 40 and HEX_RE.fullmatch(run):
-            return run
-        return "[redacted-secret]"
+            return run  # git SHA
+        if HEX_RE.fullmatch(run) and len(run) >= 32:
+            return "[redacted-secret]"  # digest-like
+        if re.search(r"\d", run):
+            return "[redacted-secret]"  # token-like: digits + secret charset
+        return run  # plain word/path runs are not secrets (tool lists, paths)
 
     text = WEBHOOK_URL_RE.sub("[redacted-webhook]", text)
     text = BEARER_RE.sub("[redacted]", text)
@@ -77,9 +83,23 @@ def webhook_id_from_url(url: str) -> str | None:
     return None
 
 
-def user_config_path() -> str:
+def user_config_path(to_name: str | None = None) -> str:
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    if to_name:
+        return os.path.join(base, "discord-notify", "webhooks", f"{to_name}.url")
     return os.path.join(base, USER_RELATIVE)
+
+
+def repo_config_path(to_name: str | None, cwd: str | None) -> str:
+    filename = f"discord-{to_name}.url" if to_name else "discord.url"
+    start = Path(cwd) if cwd else Path.cwd()
+    return str(start / REPO_DIRNAME / filename)
+
+
+def check_hook_name(to_name: str) -> str | None:
+    if not HOOK_NAME_RE.fullmatch(to_name):
+        return "webhook name must match [a-z0-9][a-z0-9._-]*"
+    return None
 
 
 def read_url_file(path: str) -> str | None:
@@ -90,7 +110,11 @@ def read_url_file(path: str) -> str | None:
         return None
 
 
-def resolve_webhook_url(url_file: str | None = None, cwd: str | None = None) -> tuple[str | None, str | None]:
+def resolve_webhook_url(
+    url_file: str | None = None,
+    cwd: str | None = None,
+    to_name: str | None = None,
+) -> tuple[str | None, str | None]:
     if url_file:
         url = read_url_file(url_file)
         if url:
@@ -99,16 +123,38 @@ def resolve_webhook_url(url_file: str | None = None, cwd: str | None = None) -> 
     if env_url:
         return env_url, ENV_VAR
     start = Path(cwd) if cwd else Path.cwd()
+    filename = f"discord-{to_name}.url" if to_name else "discord.url"
     for directory in (start, *start.parents):
-        path = directory / REPO_RELATIVE
+        path = directory / REPO_DIRNAME / filename
         url = read_url_file(str(path))
         if url:
             return url, str(path)
-    user_path = user_config_path()
+    user_path = user_config_path(to_name)
     url = read_url_file(user_path)
     if url:
         return url, user_path
     return None, None
+
+
+def named_webhooks(cwd: str | None = None) -> list[tuple[str, str]]:
+    """Collect configured named webhooks as (name, path), user + repo scope."""
+    found: list[tuple[str, str]] = []
+    user_dir = os.path.dirname(user_config_path("x"))
+    if os.path.isdir(user_dir):
+        found.extend(
+            (entry[:-4], os.path.join(user_dir, entry))
+            for entry in sorted(os.listdir(user_dir))
+            if entry.endswith(".url")
+        )
+    repo_dir = Path(cwd) if cwd else Path.cwd()
+    repo_dir = repo_dir / REPO_DIRNAME
+    if repo_dir.is_dir():
+        found.extend(
+            (entry[len("discord-"):-4], str(repo_dir / entry))
+            for entry in sorted(os.listdir(repo_dir))
+            if entry.startswith("discord-") and entry.endswith(".url")
+        )
+    return found
 
 
 def compose_content(message: str, title: str | None = None, level: str = "info") -> str:
@@ -191,6 +237,11 @@ def write_secret_file(path: str, text: str) -> None:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    if args.to:
+        problem = check_hook_name(args.to)
+        if problem:
+            print(f"discord-notify init: {problem}", file=sys.stderr)
+            return 2
     if args.url is not None:
         url = sys.stdin.read().strip() if args.url == "-" else args.url.strip()
     elif args.url_file:
@@ -208,7 +259,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     if validated is None:
         return 1
     name, webhook_id = validated
-    target = os.path.join(os.getcwd(), REPO_RELATIVE) if args.scope == "repo" else user_config_path()
+    if args.scope == "repo":
+        target = repo_config_path(args.to, os.getcwd())
+    else:
+        target = user_config_path(args.to)
     if os.path.exists(target) and not args.force:
         print(f"discord-notify init: refusing to overwrite {target} without --force", file=sys.stderr)
         return 1
@@ -230,9 +284,20 @@ def cmd_send(args: argparse.Namespace) -> int:
     if not text.strip():
         print("discord-notify send: message is empty", file=sys.stderr)
         return 2
-    url, _source = resolve_webhook_url(args.url_file)
+    if args.to:
+        problem = check_hook_name(args.to)
+        if problem:
+            print(f"discord-notify send: {problem}", file=sys.stderr)
+            return 2
+    url, _source = resolve_webhook_url(args.url_file, to_name=args.to)
     if not url:
-        print(NO_URL_HINT, file=sys.stderr)
+        if args.to:
+            print(
+                f"no webhook '{args.to}' resolved; run: discord-notify init --to {args.to} --url -",
+                file=sys.stderr,
+            )
+        else:
+            print(NO_URL_HINT, file=sys.stderr)
         return 2
     content = compose_content(text, args.title, args.level)
     code, body = post_message(url, build_payload(content))
@@ -249,6 +314,19 @@ def cmd_send(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    if args.to:
+        url, source = resolve_webhook_url(args.url_file, to_name=args.to)
+        if not url:
+            print(
+                f"no webhook '{args.to}' resolved; run: discord-notify init --to {args.to} --url -",
+                file=sys.stderr,
+            )
+            return 2
+        webhook_id = webhook_id_from_url(url)
+        label = mask_id(webhook_id) if webhook_id else "unknown"
+        print(f"source: {source}")
+        print(f"webhook id: {label}")
+        return 0
     url, source = resolve_webhook_url(args.url_file)
     if not url:
         print(NO_URL_HINT, file=sys.stderr)
@@ -257,6 +335,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     label = mask_id(webhook_id) if webhook_id else "unknown"
     print(f"source: {source}")
     print(f"webhook id: {label}")
+    named = [
+        f"{name} ({mask_id(webhook_id_from_url(read_url_file(path)) or 'unknown')})"
+        for name, path in named_webhooks()
+    ]
+    print("named webhooks: " + (", ".join(named) if named else "none"))
     return 0
 
 
@@ -269,6 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--url", help="webhook URL to store, or - to read it from stdin")
     source.add_argument("--url-file", help="file holding the webhook URL to store")
     init.add_argument("--scope", choices=("user", "repo"), default="user", help="user-global config file or ./.local/webhooks/discord.url")
+    init.add_argument("--to", help="store as a named webhook (webhooks/<name>.url, or ./.local/webhooks/discord-<name>.url with --scope repo)")
     init.add_argument("--force", action="store_true", help="overwrite an existing stored URL")
     init.set_defaults(handler=cmd_init)
 
@@ -277,10 +361,12 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--stdin", action="store_true", help="read the message from stdin when no argv text is given")
     send.add_argument("--title", help="short title prepended to the message")
     send.add_argument("--level", choices=tuple(LEVEL_PREFIX), default="info", help="message severity prefix")
+    send.add_argument("--to", help="target a named webhook (webhooks/<name>.url, or ./.local/webhooks/discord-<name>.url walking up); falls back through env and --url-file as usual")
     send.add_argument("--url-file", help="read the webhook URL from this file instead of the default resolution order")
     send.set_defaults(handler=cmd_send)
 
     status = subparsers.add_parser("status", help="show which URL source resolves and a masked webhook id")
+    status.add_argument("--to", help="report on a named webhook instead of the default")
     status.add_argument("--url-file", help="read the webhook URL from this file instead of the default resolution order")
     status.set_defaults(handler=cmd_status)
     return parser
