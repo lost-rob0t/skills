@@ -23,8 +23,11 @@ Anything the user flags as important is always announced.
   - default hook: `${XDG_CONFIG_HOME:-~/.config}/discord-notify/webhook.url`,
     `.local/webhooks/discord.url`, or `DISCORD_NOTIFY_WEBHOOK_URL`.
 - The routing contract (which purpose goes to which channel) lives in
-  the workspace's global Prolog state (`notify.pl`: `notify_route/2`,
-  `channel/2`); consult it instead of guessing a channel name.
+  the global Prolog config
+  `${XDG_CONFIG_HOME:-~/.config}/discord-notify/routes.pl`
+  (`channel/2`, `notify_route/2`, `notify_policy/1`, maintained by the
+  `/new-notify` and `/notify` commands); consult it instead of guessing
+  a channel name.
 
 ## Output
 
@@ -57,8 +60,9 @@ Each subcommand maps to a level: `start`/`milestone` -> info,
   pre-authorized that exact message in the session.
 - Announce at start, at real milestones (not every step), and at finish
   with a checkable pointer (commit, run URL, report path — sanitized).
-- Route by purpose via the workspace `notify.pl` routes; when unsure
-  which channel fits, ask the user instead of picking one.
+- Route by purpose via the global routes config
+  (`~/.config/discord-notify/routes.pl`); when unsure which channel
+  fits, ask the user instead of picking one.
 - One agent announces per task; coordinate so the loop never spams.
 - Never include credentials, tokens, webhook URLs, prompt or transcript
   content, or private filesystem paths; `discord-notify` enforces
