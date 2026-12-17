@@ -4,11 +4,14 @@
 # Subcommands:
 #   status            show checkout / pin / running-binary / unit state
 #   deploy [rev]      record last-good, update checkout, bump pin, switch, restart, verify
+#   finish            resume a deploy: verify pin, switch, restart, verify
 #   revert            restore the recorded last-good pin and redeploy it
 #   record            (re)record the last-good revert point without deploying
 #
-# The revert point is a full copy of flake.lock plus the zara rev line from
-# flake.nix, so revert restores exactly one coherent previous deployment.
+# The revert point records the previous flake.nix pin rev (plus lock and unit
+# snapshots for audit), so revert restores exactly one coherent previous
+# deployment. Lock refresh prefers the canonical input URL and falls back to
+# the local checkout when the git host is unreachable.
 set -euo pipefail
 
 ZARA_REPO="${ZARA_REPO:-$HOME/Documents/Projects/Zarathushtra}"
@@ -51,6 +54,39 @@ if m:
         sys.exit(0)
 sys.exit(1)
 EOF
+}
+
+flake_nix_zara_url() {
+  python3 - "$DOTFILES/flake.nix" <<'EOF'
+import re, sys
+src = open(sys.argv[1]).read()
+m = re.search(r'zara\s*=\s*\{(.*?)\};', src, re.S)
+if m:
+    u = re.search(r'url\s*=\s*"([^"]+)"', m.group(1))
+    if u:
+        print(u.group(1))
+        sys.exit(0)
+sys.exit(1)
+EOF
+}
+
+lock_input_original_url() { # $1 = input name
+  python3 - "$DOTFILES/flake.lock" "$1" <<'EOF'
+import json, sys
+lock = json.load(open(sys.argv[1]))
+inputs = lock["nodes"][lock["root"]]["inputs"]
+node = inputs.get(sys.argv[2])
+if node is None:
+    sys.exit(1)
+print(lock["nodes"][node].get("original", {}).get("url", ""))
+EOF
+}
+
+lock_node_is_fresh() { # $1 = input name; fresh = node was locked for the
+                       # exact input declaration currently in flake.nix
+  local declared
+  declared="$(flake_nix_zara_url 2>/dev/null)" || return 1
+  [ "$declared" = "$(lock_input_original_url "$1" 2>/dev/null)" ]
 }
 
 set_flake_nix_zara_rev() { # $1 = rev
@@ -108,7 +144,7 @@ update_checkout() { # $1 = expected rev (empty = master head)
     return
   fi
   log "updating checkout at $ZARA_REPO"
-  timeout 90 git -C "$ZARA_REPO" fetch --forced-update origin master \
+  timeout 90 git -C "$ZARA_REPO" fetch --force origin master \
     || log "fetch failed or slow; continuing from local refs"
   git -C "$ZARA_REPO" merge --ff-only origin/master \
     || die "fast-forward merge failed; resolve the checkout by hand"
@@ -117,6 +153,25 @@ update_checkout() { # $1 = expected rev (empty = master head)
     die "checkout is $have, expected $want"
   fi
   log "checkout at $have"
+}
+
+refresh_lock() { # $1 = target rev, $2 = local repo for canonical-fetch fallback;
+                 # zara-only (freshness check reads the zara input declaration)
+  lock_node_is_fresh zara && [ "$(lock_input_rev zara)" = "$1" ] && return 0
+  log "refreshing flake.lock zara node"
+  if timeout 180 nix flake update zara --flake "$DOTFILES" >/dev/null 2>&1 \
+      || timeout 180 nix flake lock ~/.dotfiles --update-input zara >/dev/null 2>&1; then
+    :
+  elif [ -n "$2" ] && timeout 180 nix flake lock ~/.dotfiles \
+        --override-input zara "git+file://$2?rev=$1" >/dev/null 2>&1; then
+    log "canonical fetch failed; locked zara from local checkout $2 (re-resolve canonically when the host returns)"
+  else
+    die "could not refresh flake.lock for zara"
+  fi
+  [ "$(lock_input_rev zara)" = "$1" ] \
+    || die "flake.lock zara rev $(lock_input_rev zara) != target $1"
+  lock_node_is_fresh zara || die "lock node for zara is stale (original != flake.nix)"
+  log "lock pin resolved to $1"
 }
 
 bump_pin() { # $1 = target rev
@@ -129,17 +184,7 @@ bump_pin() { # $1 = target rev
     log "bumping pin $before -> $rev"
     set_flake_nix_zara_rev "$rev"
   fi
-  if lock_input_rev zara >/dev/null 2>&1 \
-      && [ "$(lock_input_rev zara)" != "$rev" ]; then
-    log "refreshing flake.lock zara node"
-    timeout 300 nix flake update zara --flake "$DOTFILES" 2>&1 \
-      || timeout 300 nix flake lock --update-input zara \
-           --flake "$DOTFILES" 2>&1 \
-      || die "nix could not resolve the zara input (network?); pin edit kept in flake.nix"
-  fi
-  [ "$(lock_input_rev zara)" = "$rev" ] \
-    || die "flake.lock zara rev $(lock_input_rev zara) != target $rev"
-  log "lock pin resolved to $rev"
+  refresh_lock "$rev" "$ZARA_REPO"
 }
 
 # --- stale-instance cleanup (KB: lock / control-socket takeover) -------------
@@ -279,13 +324,30 @@ cmd_deploy() {
   log "revert anytime with: zara-deploy revert"
 }
 
+cmd_finish() {
+  require git; require python3; require nix; require systemctl
+  rev="$(git -C "$ZARA_REPO" rev-parse HEAD)"
+  bump_pin "$rev"
+  home_manager_switch
+  restart_stack
+  cmd_status
+  log "revert anytime with: zara-deploy revert"
+}
+
 cmd_revert() {
-  [ -f "$STATE_DIR/last-good.flake.lock" ] \
+  local old_rev
+  [ -f "$STATE_DIR/last-good.json" ] \
     || die "no last-good revert point recorded in $STATE_DIR"
-  cp "$STATE_DIR/last-good.flake.lock" "$STATE_DIR/pre-revert.flake.lock"
-  cp "$STATE_DIR/last-good.flake.lock" "$DOTFILES/flake.lock"
-  set_flake_nix_zara_rev "$(python3 -c "import json;print(json.load(open('$STATE_DIR/last-good.json'))['flake_nix_zara_rev'])")"
-  log "restored last-good pin $(flake_nix_zara_rev); previous state in pre-revert.flake.lock"
+  old_rev="$(python3 -c "import json;print(json.load(open('$STATE_DIR/last-good.json'))['flake_nix_zara_rev'])")"
+  [ -n "$old_rev" ] || die "last-good record has no flake.nix pin rev"
+  git -C "$ZARA_REPO" cat-file -e "$old_rev^{commit}" 2>/dev/null \
+    || timeout 90 git -C "$ZARA_REPO" fetch --force origin master \
+    || die "recorded revert rev $old_rev is not available locally"
+  cp "$STATE_DIR/last-good.json" "$STATE_DIR/pre-revert.json"
+  cp "$DOTFILES/flake.lock" "$STATE_DIR/pre-revert.flake.lock"
+  set_flake_nix_zara_rev "$old_rev"
+  log "restoring pin $old_rev (previous state kept as pre-revert.*)"
+  refresh_lock "$old_rev" "$ZARA_REPO"
   home_manager_switch
   restart_stack
   cmd_status
@@ -294,7 +356,8 @@ cmd_revert() {
 case "${1:-}" in
   status) cmd_status ;;
   deploy) shift; cmd_deploy "${1:-}" ;;
+  finish) cmd_finish ;;
   revert) cmd_revert ;;
   record) record_last_good ;;
-  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
