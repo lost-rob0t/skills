@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# zara-deploy - update the Zara checkout, bump its flake pin, switch, restart the stack.
+#
+# Subcommands:
+#   status            show checkout / pin / running-binary / unit state
+#   deploy [rev]      record last-good, update checkout, bump pin, switch, restart, verify
+#   revert            restore the recorded last-good pin and redeploy it
+#   record            (re)record the last-good revert point without deploying
+#
+# The revert point is a full copy of flake.lock plus the zara rev line from
+# flake.nix, so revert restores exactly one coherent previous deployment.
+set -euo pipefail
+
+ZARA_REPO="${ZARA_REPO:-$HOME/Documents/Projects/Zarathushtra}"
+DOTFILES="${DOTFILES:-$HOME/.dotfiles}"
+HM_TARGET="${HM_TARGET:-unseen@flake}"
+STATE_DIR="${ZARA_DEPLOY_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/zara-deploy}"
+ZARA_PORT="${ZARA_PORT:-6060}"
+UNITS=(zara-server zara-pair zara-desktop zara-wake)
+RUNTIME_DIR="/run/user/$(id -u)/zarathushtra"
+CONTROL_SOCK="$RUNTIME_DIR/zara-control.sock"
+
+log() { printf '[zara-deploy] %s\n' "$*"; }
+die() { printf '[zara-deploy] ERROR: %s\n' "$*" >&2; exit 1; }
+
+require() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
+
+# --- read current state ------------------------------------------------------
+
+lock_input_rev() { # $1 = input name
+  python3 - "$DOTFILES/flake.lock" "$1" <<'EOF'
+import json, sys
+lock = json.load(open(sys.argv[1]))
+inputs = lock["nodes"][lock["root"]]["inputs"]
+node = inputs.get(sys.argv[2])
+if node is None:
+    sys.exit(1)
+print(lock["nodes"][node]["locked"]["rev"])
+EOF
+}
+
+flake_nix_zara_rev() {
+  python3 - "$DOTFILES/flake.nix" <<'EOF'
+import re, sys
+src = open(sys.argv[1]).read()
+m = re.search(r'zara\s*=\s*\{(.*?)\};', src, re.S)
+if m:
+    r = re.search(r'rev=([0-9a-f]{40})', m.group(1))
+    if r:
+        print(r.group(1))
+        sys.exit(0)
+sys.exit(1)
+EOF
+}
+
+set_flake_nix_zara_rev() { # $1 = rev
+  python3 - "$DOTFILES/flake.nix" "$1" <<'EOF'
+import re, sys
+path, rev = sys.argv[1], sys.argv[2]
+src = open(path).read()
+def repl(m):
+    return re.sub(r'rev=[0-9a-f]{40}', 'rev=' + rev, m.group(0))
+new = re.sub(r'zara\s*=\s*\{.*?\};', repl, src, count=1, flags=re.S)
+if 'rev=' + rev not in new:
+    sys.exit('could not rewrite the zara input rev')
+open(path, 'w').write(new)
+EOF
+}
+
+server_exec_store() {
+  systemctl --user show zara-server -p ExecStart --value 2>/dev/null \
+    | sed -n 's/.*{ path=\([^ ;]*\).*/\1/p' | head -1
+}
+
+unit_state() { systemctl --user is-active "$1" 2>/dev/null || true; }
+
+# --- revert point ------------------------------------------------------------
+
+record_last_good() {
+  mkdir -p "$STATE_DIR"
+  cp "$DOTFILES/flake.lock" "$STATE_DIR/last-good.flake.lock"
+  python3 - "$STATE_DIR" "$DOTFILES" <<EOF
+import datetime, json, subprocess, sys
+state_dir, dotfiles = sys.argv[1], sys.argv[2]
+def git(*args):
+    return subprocess.run(['git', '-C', dotfiles, *args],
+                          capture_output=True, text=True).stdout.strip()
+info = {
+    'recorded': datetime.datetime.now().isoformat(timespec='seconds'),
+    'flake_nix_zara_rev': '$(flake_nix_zara_rev || true)',
+    'lock_zara_rev': '$(lock_input_rev zara || true)',
+    'server_exec_store': '$(server_exec_store)',
+    'dotfiles_head': git('rev-parse', '--short', 'HEAD'),
+}
+json.dump(info, open(state_dir + '/last-good.json', 'w'), indent=2)
+print(json.dumps(info))
+EOF
+  log "recorded last-good revert point in $STATE_DIR"
+}
+
+# --- checkout + pin ----------------------------------------------------------
+
+update_checkout() { # $1 = expected rev (empty = master head)
+  local want="$1" have
+  have="$(git -C "$ZARA_REPO" rev-parse HEAD)"
+  if [ -n "$want" ] && [ "$have" = "$want" ]; then
+    log "checkout already at $want"
+    return
+  fi
+  log "updating checkout at $ZARA_REPO"
+  timeout 90 git -C "$ZARA_REPO" fetch --forced-update origin master \
+    || log "fetch failed or slow; continuing from local refs"
+  git -C "$ZARA_REPO" merge --ff-only origin/master \
+    || die "fast-forward merge failed; resolve the checkout by hand"
+  have="$(git -C "$ZARA_REPO" rev-parse HEAD)"
+  if [ -n "$want" ] && [ "$have" != "$want" ]; then
+    die "checkout is $have, expected $want"
+  fi
+  log "checkout at $have"
+}
+
+bump_pin() { # $1 = target rev
+  local rev="$1" before
+  before="$(flake_nix_zara_rev || true)"
+  [ -n "$before" ] || die "no rev= pin found in the zara input of flake.nix"
+  if [ "$before" = "$rev" ]; then
+    log "pin already at $rev"
+  else
+    log "bumping pin $before -> $rev"
+    set_flake_nix_zara_rev "$rev"
+  fi
+  if lock_input_rev zara >/dev/null 2>&1 \
+      && [ "$(lock_input_rev zara)" != "$rev" ]; then
+    log "refreshing flake.lock zara node"
+    timeout 300 nix flake update zara --flake "$DOTFILES" 2>&1 \
+      || timeout 300 nix flake lock --update-input zara \
+           --flake "$DOTFILES" 2>&1 \
+      || die "nix could not resolve the zara input (network?); pin edit kept in flake.nix"
+  fi
+  [ "$(lock_input_rev zara)" = "$rev" ] \
+    || die "flake.lock zara rev $(lock_input_rev zara) != target $rev"
+  log "lock pin resolved to $rev"
+}
+
+# --- stale-instance cleanup (KB: lock / control-socket takeover) -------------
+
+pid_in_unit_cgroup() { # $1 = pid, $2 = unit name
+  grep -q "$2.service" "/proc/$1/cgroup" 2>/dev/null
+}
+
+term_stale() { # $1 = unit name, remaining args = pgrep pattern parts
+  local unit="$1"; shift
+  local pid
+  while IFS= read -r pid; do
+    pid_in_unit_cgroup "$pid" "$unit" && continue
+    log "TERM stale $unit candidate pid $pid ($(tr '\0' ' ' < /proc/$pid/cmdline))"
+    kill -TERM "$pid" 2>/dev/null || true
+  done < <(pgrep -f "$*")
+}
+
+stale_cleanup() {
+  term_stale zara-server 'python -m zara[.]server'
+  term_stale zara-desktop 'python -m zara[.]desktop[.]app'
+  local line pid
+  while IFS= read -r line; do
+    pid="$(sed -n 's/.*pid=\([0-9]*\).*/\1/p' <<<"$line" | head -1)"
+    [ -n "$pid" ] || continue
+    pid_in_unit_cgroup "$pid" zara-desktop && continue
+    log "TERM stale desktop control-socket owner pid $pid"
+    kill -TERM "$pid" 2>/dev/null || true
+  done < <(ss -xlp 2>/dev/null | grep -F 'zara-desktop-control' || true)
+  sleep 1
+}
+
+# --- switch + restart + verify ----------------------------------------------
+
+home_manager_switch() {
+  require home-manager
+  log "home-manager switch --flake $DOTFILES#$HM_TARGET (this can take a while)"
+  home-manager switch --flake "$DOTFILES#$HM_TARGET" \
+    || die "home-manager switch failed; pin edits are kept, fix the build and rerun"
+}
+
+wait_for_sock() { # $1 = socket path, $2 = timeout seconds
+  local i=0
+  while [ "$i" -lt "$2" ]; do
+    [ -S "$1" ] && return 0
+    sleep 1; i=$((i + 1))
+  done
+  return 1
+}
+
+restart_stack() {
+  local unit store_new
+  store_new="$(server_exec_store)"
+  [ -x "$store_new" ] || die "server ExecStart target missing: $store_new"
+  if [ -d "$HOME/.config/systemd/user/zara-server.service.d" ] \
+      || [ -d "$HOME/.config/systemd/user/zara-wake.service.d" ]; then
+    die "systemd drop-in override dir present; it silently pins a stale binary - archive and remove it first"
+  fi
+
+  stale_cleanup
+
+  log "restarting zara-server"
+  systemctl --user restart zara-server
+  wait_for_sock "$CONTROL_SOCK" 90 \
+    || { journalctl --user -u zara-server -n 15 --no-pager; die "control socket did not appear"; }
+
+  log "restarting zara-pair (after control socket exists)"
+  systemctl --user restart zara-pair || true
+  if [ "$(unit_state zara-pair)" != active ]; then
+    log "pair failed once (startup race); retrying"
+    sleep 2
+    systemctl --user restart zara-pair || true
+    [ "$(unit_state zara-pair)" = active ] \
+      || journalctl --user -u zara-pair -n 8 --no-pager
+  fi
+
+  log "restarting zara-desktop"
+  systemctl --user restart zara-desktop || true
+  sleep 2
+  if [ "$(unit_state zara-desktop)" != active ]; then
+    log "desktop inactive after restart (no-delta switch trap); explicit start"
+    systemctl --user start zara-desktop || true
+    sleep 2
+  fi
+  [ "$(unit_state zara-desktop)" = active ] \
+    || { journalctl --user -u zara-desktop -n 15 --no-pager; die "zara-desktop not active"; }
+
+  log "restarting zara-wake"
+  systemctl --user restart zara-wake || true
+  sleep 2
+
+  local failed=0
+  for unit in "${UNITS[@]}"; do
+    if [ "$(unit_state "$unit")" = active ]; then
+      log "OK $unit active"
+    else
+      log "FAIL $unit not active"; failed=1
+    fi
+  done
+  ss -tln 2>/dev/null | grep -q ":$ZARA_PORT " \
+    && log "OK server listening on :$ZARA_PORT" \
+    || { log "FAIL server not listening on :$ZARA_PORT"; failed=1; }
+  [ "$failed" -eq 0 ] || die "stack verification failed; see unit journals above"
+  log "deployed binary: $store_new"
+}
+
+# --- subcommands -------------------------------------------------------------
+
+cmd_status() {
+  log "checkout   $(git -C "$ZARA_REPO" rev-parse --short HEAD) ($ZARA_REPO)"
+  log "pin        flake.nix rev=$(flake_nix_zara_rev || echo '(none)')"
+  log "lock       flake.lock zara=$(lock_input_rev zara 2>/dev/null || echo '?')"
+  log "skills     flake.lock skills=$(lock_input_rev skills 2>/dev/null || echo '?')"
+  log "server bin $(server_exec_store || echo inactive)"
+  for unit in "${UNITS[@]}"; do
+    log "unit       $unit: $(unit_state "$unit")"
+  done
+  if [ -f "$STATE_DIR/last-good.json" ]; then
+    log "last-good  $(tr -d '\n ' < "$STATE_DIR/last-good.json")"
+  else
+    log "last-good  (none recorded)"
+  fi
+}
+
+cmd_deploy() {
+  local rev="${1:-}"
+  require git; require python3; require nix; require systemctl
+  [ -f "$DOTFILES/flake.nix" ] || die "flake not found: $DOTFILES/flake.nix"
+  [ -d "$ZARA_REPO/.git" ] || die "zara repo not found: $ZARA_REPO"
+  record_last_good
+  update_checkout "$rev"
+  rev="$(git -C "$ZARA_REPO" rev-parse HEAD)"
+  bump_pin "$rev"
+  home_manager_switch
+  restart_stack
+  cmd_status
+  log "revert anytime with: zara-deploy revert"
+}
+
+cmd_revert() {
+  [ -f "$STATE_DIR/last-good.flake.lock" ] \
+    || die "no last-good revert point recorded in $STATE_DIR"
+  cp "$STATE_DIR/last-good.flake.lock" "$STATE_DIR/pre-revert.flake.lock"
+  cp "$STATE_DIR/last-good.flake.lock" "$DOTFILES/flake.lock"
+  set_flake_nix_zara_rev "$(python3 -c "import json;print(json.load(open('$STATE_DIR/last-good.json'))['flake_nix_zara_rev'])")"
+  log "restored last-good pin $(flake_nix_zara_rev); previous state in pre-revert.flake.lock"
+  home_manager_switch
+  restart_stack
+  cmd_status
+}
+
+case "${1:-}" in
+  status) cmd_status ;;
+  deploy) shift; cmd_deploy "${1:-}" ;;
+  revert) cmd_revert ;;
+  record) record_last_good ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
