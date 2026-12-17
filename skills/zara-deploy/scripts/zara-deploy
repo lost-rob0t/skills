@@ -82,11 +82,46 @@ print(lock["nodes"][node].get("original", {}).get("url", ""))
 EOF
 }
 
-lock_node_is_fresh() { # $1 = input name; fresh = node was locked for the
-                       # exact input declaration currently in flake.nix
-  local declared
-  declared="$(flake_nix_zara_url 2>/dev/null)" || return 1
-  [ "$declared" = "$(lock_input_original_url "$1" 2>/dev/null)" ]
+lock_node_is_fresh() { # $1 = input name; fresh = the lock node's original
+  # declaration matches the flake.nix input as nix would normalize it.
+  # Handles the git+https form this script manages (query ref/rev params
+  # split into fields by nix); anything else is compared conservatively.
+  python3 - "$DOTFILES/flake.nix" "$DOTFILES/flake.lock" "$1" <<'EOF'
+import json, re, sys, urllib.parse
+
+src = open(sys.argv[1]).read()
+lock = json.load(open(sys.argv[2]))
+name = sys.argv[3]
+
+m = re.search(re.escape(name) + r'\s*=\s*\{(.*?)\};', src, re.S)
+if not m:
+    sys.exit(1)
+u = re.search(r'url\s*=\s*"([^"]+)"', m.group(1))
+if not u:
+    sys.exit(1)
+raw = u.group(1)
+
+inputs = lock["nodes"][lock["root"]]["inputs"]
+node_id = inputs.get(name)
+if node_id is None:
+    sys.exit(1)
+orig = lock["nodes"][node_id].get("original", {})
+
+base, _, query = raw.partition("?")
+params = urllib.parse.parse_qs(query)
+norm_url = re.sub(r'^git\+', '', base).rstrip('/')
+fields = {
+    "url": norm_url,
+    "ref": params.get("ref", [None])[0],
+    "rev": params.get("rev", [None])[0],
+}
+ok = orig.get("url", "").rstrip('/') == fields["url"]
+if orig.get("type") == "git":
+    ok = ok and orig.get("ref") == fields["ref"]
+    ok = ok and orig.get("rev") == fields["rev"]
+print("fresh" if ok else "stale")
+sys.exit(0 if ok else 1)
+EOF
 }
 
 set_flake_nix_zara_rev() { # $1 = rev
