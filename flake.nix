@@ -70,6 +70,7 @@
         youtube-context = ./skills/youtube-context;
         worker-orchestration = ./skills/worker-orchestration;
         xron = ./skills/xron;
+        zara-deploy = ./skills/zara-deploy;
         zara-mcp = ./skills/zara-mcp;
         zara-phone-pair = ./skills/zara-phone-pair;
         zeromq-design = ./skills/zeromq-design;
